@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -26,6 +27,11 @@ type OCPClient struct {
 	http     *http.Client
 }
 
+const (
+	pollInterval    = 15 * time.Second
+	maxPollFailures = 5
+)
+
 func New(endpoint, token string, verifySsl bool, debug bool) *OCPClient {
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: !verifySsl},
@@ -36,6 +42,40 @@ func New(endpoint, token string, verifySsl bool, debug bool) *OCPClient {
 		debug:    debug,
 		http:     &http.Client{Transport: transport},
 	}
+}
+
+type TransportError struct{ Err error }
+
+func (e *TransportError) Error() string {
+	return fmt.Sprintf("failed to execute HTTP request: %s", e.Err)
+}
+func (e *TransportError) Unwrap() error { return e.Err }
+
+type HTTPStatusError struct {
+	Status int
+	Body   string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("GQL request failed with status %d: %s", e.Status, e.Body)
+}
+
+func isTransient(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var transport *TransportError
+	if errors.As(err, &transport) {
+		return true
+	}
+	var status *HTTPStatusError
+	if errors.As(err, &status) {
+		switch status.Status {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+	}
+	return false
 }
 
 type GQLRequest struct {
@@ -110,7 +150,7 @@ func (c *OCPClient) Do(ctx context.Context, request GQLRequest, result interface
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to execute HTTP request: %w", err)
+		return &TransportError{Err: err}
 	}
 	defer resp.Body.Close()
 
@@ -129,7 +169,7 @@ func (c *OCPClient) Do(ctx context.Context, request GQLRequest, result interface
 		if len(bodyPreview) > 500 {
 			bodyPreview = bodyPreview[:500] + "... (truncated)"
 		}
-		return fmt.Errorf("GQL request failed with status %d: %s", resp.StatusCode, bodyPreview)
+		return &HTTPStatusError{Status: resp.StatusCode, Body: bodyPreview}
 	}
 
 	var gqlResp GQLResponse
@@ -239,21 +279,107 @@ query task($id: GlobalID!) {
   taskExecution(id: $id) {
     id
     state
+    step
   }
 }`
 
+const taskLogQuery = `
+query taskLog($id: GlobalID!) {
+  taskExecution(id: $id) {
+    taskLogList(first: 100) { edges { node { createdAt severity log } } }
+  }
+}`
+
+const (
+	maxTaskLogLines   = 3
+	maxTaskLogChars   = 300
+	taskLogLookupTime = 30 * time.Second
+)
+
+func (c *OCPClient) withTaskLog(ctx context.Context, taskID string, outcomeErr error) error {
+	ctx, cancel := context.WithTimeout(ctx, taskLogLookupTime)
+	defer cancel()
+
+	var res struct {
+		TaskExecution struct {
+			TaskLogList struct {
+				Edges []struct {
+					Node struct {
+						CreatedAt string
+						Severity  string
+						Log       string
+					}
+				}
+			}
+		}
+	}
+	if err := c.Do(ctx, GQLRequest{Query: taskLogQuery, Variables: map[string]interface{}{"id": taskID}}, &res); err != nil {
+		return outcomeErr
+	}
+
+	type entry struct{ createdAt, log string }
+	var entries []entry
+	for _, edge := range res.TaskExecution.TaskLogList.Edges {
+		if edge.Node.Severity == "ERROR" || edge.Node.Severity == "CRITICAL" {
+			entries = append(entries, entry{edge.Node.CreatedAt, edge.Node.Log})
+		}
+	}
+	if len(entries) == 0 {
+		return outcomeErr
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].createdAt > entries[j].createdAt })
+	if len(entries) > maxTaskLogLines {
+		entries = entries[:maxTaskLogLines]
+	}
+
+	var b strings.Builder
+	for _, e := range entries {
+		line := e.log
+		if runes := []rune(line); len(runes) > maxTaskLogChars {
+			line = string(runes[:maxTaskLogChars]) + "..."
+		}
+		fmt.Fprintf(&b, "\n  %s %s", e.createdAt, line)
+	}
+	return fmt.Errorf("%w\nlatest task log errors:%s", outcomeErr, b.String())
+}
+
+func TaskOutcome(taskID, state, step string) (bool, error) {
+	detail := ""
+	if step != "" {
+		detail = fmt.Sprintf(" at step %q", step)
+	}
+	switch state {
+	case "SUCCESS":
+		return true, nil
+	case "CANCELED", "FAILURE", "INVALID_INPUT":
+		return true, fmt.Errorf("task %s ended with state %s%s", taskID, state, detail)
+	case "AWAITING_ACTION":
+		return true, fmt.Errorf(
+			"task %s is awaiting manual action%s and will not progress on its own; check its task log in OCP",
+			taskID, detail,
+		)
+	}
+	return false, nil
+}
+
 func (c *OCPClient) AwaitTask(ctx context.Context, taskID string, opts ...*DoOpts) error {
-	ticker := time.NewTicker(15 * time.Second)
+	if taskID == "" {
+		return errors.New("no task ID to await: the mutation did not return a task")
+	}
+
+	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
+	failures := 0
 	for {
 		var res struct {
 			TaskExecution struct {
 				ID    string
 				State string
+				Step  string
 			}
 		}
-		if err := c.Do(
+		err := c.Do(
 			ctx,
 			GQLRequest{
 				Query:     query,
@@ -261,16 +387,23 @@ func (c *OCPClient) AwaitTask(ctx context.Context, taskID string, opts ...*DoOpt
 			},
 			&res,
 			opts...,
-		); err != nil {
+		)
+		switch {
+		case err == nil:
+			failures = 0
+			if done, outcomeErr := TaskOutcome(taskID, res.TaskExecution.State, res.TaskExecution.Step); done {
+				if outcomeErr != nil {
+					return c.withTaskLog(ctx, taskID, outcomeErr)
+				}
+				return nil
+			}
+		case isTransient(err):
+			failures++
+			if failures >= maxPollFailures {
+				return fmt.Errorf("awaiting task %s: giving up after %d consecutive poll failures: %w", taskID, failures, err)
+			}
+		default:
 			return err
-		}
-
-		switch res.TaskExecution.State {
-		case "SUCCESS":
-			return nil
-
-		case "CANCELED", "FAILURE", "INVALID_INPUT":
-			return errors.New("task failed")
 		}
 
 		select {
