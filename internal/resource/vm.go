@@ -155,6 +155,12 @@ func (r *vmResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 			"disks": disksAttribute(),
 			"nics":  nicsAttribute(),
 
+			"workflows": workflowsAttribute(),
+
+			"deletion_disks_retention_days": deletionDisksRetentionDaysAttribute(),
+			"deletion_grace_period_days":    deletionGracePeriodDaysAttribute(),
+			"decommission_workflows":        decommissionWorkflowsAttribute(),
+
 			"creation_task_id": schema.StringAttribute{
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -203,6 +209,12 @@ type vmResourceModel struct {
 	Tags  types.Set  `tfsdk:"tag_ids"`
 	Disks types.List `tfsdk:"disks"`
 	NICS  types.List `tfsdk:"nics"`
+
+	Workflows types.List `tfsdk:"workflows"`
+
+	DeletionDisksRetentionDays types.Int32 `tfsdk:"deletion_disks_retention_days"`
+	DeletionGracePeriodDays    types.Int32 `tfsdk:"deletion_grace_period_days"`
+	DecommissionWorkflows      types.List  `tfsdk:"decommission_workflows"`
 
 	CreationTaskID    types.String  `tfsdk:"creation_task_id"`
 	AwaitDeletionTask types.Bool    `tfsdk:"await_deletion_task"`
@@ -332,6 +344,9 @@ func (r *vmResource) Create(ctx context.Context, req resource.CreateRequest, res
 			})
 		}
 		input["localDiskList"] = disksInput
+	}
+	if len(data.Workflows.Elements()) > 0 {
+		input["workflowListV2"] = workflowsInput(ctx, data.Workflows, &resp.Diagnostics)
 	}
 
 	if resp.Diagnostics.HasError() {
@@ -498,6 +513,7 @@ func (r *vmResource) Update(ctx context.Context, req resource.UpdateRequest, res
 	}
 
 	if !needsRefresh {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return
 	}
 	var res struct{ Data client.VMGQL }
@@ -539,7 +555,7 @@ func (r *vmResource) Delete(ctx context.Context, req resource.DeleteRequest, res
 		ctx,
 		client.GQLRequest{
 			Query:     client.VMQuery,
-			Variables: map[string]interface{}{"id": data.ID.ValueString()},
+			Variables: map[string]interface{}{"input": data.deleteInput(ctx, &resp.Diagnostics)},
 			Operation: "delete",
 		},
 		&res,

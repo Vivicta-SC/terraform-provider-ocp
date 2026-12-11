@@ -181,6 +181,8 @@ func TestVMCreate_SendsExplicitNICIPv4(t *testing.T) {
 		MemorySizeGB:           types.Int32Value(4),
 		NICS:                   nicsList,
 		Disks:                  types.ListNull(diskObjectType),
+		Workflows:              types.ListNull(workflowObjectType),
+		DecommissionWorkflows:  types.ListNull(workflowObjectType),
 		Tags:                   types.SetNull(types.StringType),
 		Timeouts: timeoutsModel{
 			Create: timetypes.NewGoDurationValue(30 * time.Minute),
@@ -315,6 +317,8 @@ func TestVMUpdate_SendsCoresPerSocketOnResize(t *testing.T) {
 		MemorySizeGB:           types.Int32Value(4),
 		NICS:                   types.ListNull(nicObjectType),
 		Disks:                  types.ListNull(diskObjectType),
+		Workflows:              types.ListNull(workflowObjectType),
+		DecommissionWorkflows:  types.ListNull(workflowObjectType),
 		Tags:                   types.SetNull(types.StringType),
 		Timeouts: timeoutsModel{
 			Create: timetypes.NewGoDurationValue(30 * time.Minute),
