@@ -6,6 +6,7 @@ package resource
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/Vivicta-SC/terraform-provider-ocp/internal/client"
 	"github.com/Vivicta-SC/terraform-provider-ocp/internal/utils"
@@ -15,6 +16,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/identityschema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
@@ -26,24 +28,33 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
 var _ resource.ResourceWithConfigure = &vmResource{}
+var _ resource.ResourceWithIdentity = &vmResource{}
 var _ resource.ResourceWithImportState = &vmResource{}
+var _ resource.ResourceWithModifyPlan = &vmResource{}
 
 // These attributes have no queryable equivalent on the OCP API - they only affect
 // how the VM is created (e.g. "join this VM to a domain during setup") and cannot
 // be read back. They're preserved as-is on ordinary refresh (never touched by
 // intoModel), and seeded with these same defaults on import so that importing a
 // VM whose config matches the common/default case produces a no-op plan instead
-// of an unconditional forced replacement.
+// of a spurious diff.
 const (
 	defaultJoinToDomain      = false
 	defaultAwaitDeletionTask = true
 	defaultAllowRestart      = false
 )
+
+const vmFullnameQuery = `
+query find($filters: VirtualHostFilter) {
+  data: virtualHost(filters: $filters, required: false) { id fullname }
+}
+`
 
 func NewVMResource() resource.Resource { return &vmResource{} }
 
@@ -58,6 +69,21 @@ func (r *vmResource) Configure(_ context.Context, req resource.ConfigureRequest,
 	}
 	r.client = req.ProviderData.(*client.OCPClient)
 }
+func (r *vmResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
+	resp.IdentitySchema = identityschema.Schema{
+		Attributes: map[string]identityschema.Attribute{
+			"fullname": identityschema.StringAttribute{RequiredForImport: true},
+		},
+	}
+}
+
+func setVMIdentity(ctx context.Context, identity *tfsdk.ResourceIdentity, fullname string) diag.Diagnostics {
+	if identity == nil {
+		return nil
+	}
+	return identity.SetAttribute(ctx, path.Root("fullname"), fullname)
+}
+
 func (r *vmResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Use this resource to manage OCP VirtualHost.",
@@ -131,11 +157,11 @@ func (r *vmResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"join_to_domain": schema.BoolAttribute{
-				Description:   "Not readable via the OCP API. Preserved as-is on refresh; seeded to its default on import.",
-				Optional:      true,
-				Computed:      true,
-				Default:       booldefault.StaticBool(defaultJoinToDomain),
-				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()},
+				Description: "Only used when the VM is created: join the VM to its domain." +
+					" Not readable via the OCP API; seeded to its default on import. Changing it later does not recreate the VM.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(defaultJoinToDomain),
 			},
 			"cluster_type": schema.StringAttribute{
 				Description:   "Allowed values: `PRIMARY` & `SECONDARY`. Defaults to `PRIMARY`",
@@ -176,7 +202,7 @@ func (r *vmResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 					" Not readable via the OCP API; seeded to its default on import.",
 				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
-			"timeouts": timeoutAttribute(ctx, "20m", "15s", "20m", "20m"),
+			"timeouts": timeoutAttribute(ctx, defaultCreateTimeout, defaultReadTimeout, defaultUpdateTimeout, defaultDeleteTimeout),
 		},
 	}
 }
@@ -355,6 +381,7 @@ func (r *vmResource) Create(ctx context.Context, req resource.CreateRequest, res
 	resp.Diagnostics.Append(data.intoModelWithoutCreationUnknown(ctx, &res.VirtualHost)...)
 	data.CreationTaskID = types.StringValue(res.TaskExecution.ID)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(setVMIdentity(ctx, resp.Identity, res.VirtualHost.Fullname)...)
 
 	tflog.Info(ctx, fmt.Sprintf("Awaiting VM creation task with timeout: %s", createTimeout.String()))
 	ctx, cancel := context.WithTimeout(ctx, createTimeout)
@@ -413,19 +440,133 @@ func (r *vmResource) Read(ctx context.Context, req resource.ReadRequest, resp *r
 
 	resp.Diagnostics.Append(data.intoModel(ctx, &res.Data)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(setVMIdentity(ctx, resp.Identity, res.Data.Fullname)...)
 }
 
 func (r *vmResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	if req.ID == "" && req.Identity != nil {
+		r.importByFullname(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+	}
 
 	// join_to_domain, await_deletion_task & allow_restart cannot be recovered from
 	// the API (see the constants' doc comment above). Seed them with their schema
 	// defaults instead of leaving them null, so the subsequent Read - which never
 	// touches them - produces a no-op plan for the common case where the config
-	// also relies on those defaults, rather than an unconditional forced replace.
+	// also relies on those defaults, rather than a spurious diff.
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("join_to_domain"), types.BoolValue(defaultJoinToDomain))...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("await_deletion_task"), types.BoolValue(defaultAwaitDeletionTask))...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("allow_restart"), types.BoolValue(defaultAllowRestart))...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("timeouts"), defaultTimeoutsValue(defaultCreateTimeout, defaultReadTimeout, defaultUpdateTimeout, defaultDeleteTimeout))...)
+}
+
+func (r *vmResource) importByFullname(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	var fullname types.String
+	resp.Diagnostics.Append(req.Identity.GetAttribute(ctx, path.Root("fullname"), &fullname)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	var res struct {
+		Data *struct{ ID, Fullname string }
+	}
+	if err := r.client.Do(
+		ctx,
+		client.GQLRequest{
+			Query: vmFullnameQuery,
+			Variables: map[string]interface{}{
+				"filters": map[string]interface{}{"fullname": map[string]interface{}{"exact": fullname.ValueString()}},
+			},
+			Operation: "find",
+		},
+		&res,
+		&client.DoOpts{Diags: &resp.Diagnostics},
+	); err != nil {
+		resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Could not look up VM with fullname %q: %s", fullname.ValueString(), err))
+		return
+	}
+	if res.Data == nil {
+		resp.Diagnostics.AddError("VM Not Found", fmt.Sprintf("No VM with fullname %q was found.", fullname.ValueString()))
+		return
+	}
+
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), res.Data.ID)...)
+	resp.Diagnostics.Append(setVMIdentity(ctx, resp.Identity, res.Data.Fullname)...)
+}
+
+func (r *vmResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+
+	var planJoin, stateJoin types.Bool
+	var planNICs, stateNICs types.List
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("join_to_domain"), &planJoin)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("join_to_domain"), &stateJoin)...)
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("nics"), &planNICs)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("nics"), &stateNICs)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	var changed []string
+	if utils.HasChangedWith(planJoin, stateJoin) {
+		changed = append(changed, "join_to_domain")
+	}
+	if utils.IsKnown(planNICs) && utils.IsKnown(stateNICs) {
+		var planNIC, stateNIC []nicModel
+		resp.Diagnostics.Append(planNICs.ElementsAs(ctx, &planNIC, false)...)
+		resp.Diagnostics.Append(stateNICs.ElementsAs(ctx, &stateNIC, false)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		for i := 0; i < len(planNIC) && i < len(stateNIC); i++ {
+			if utils.HasChangedWith(planNIC[i].AutoAssignIp, stateNIC[i].AutoAssignIp) {
+				changed = append(changed, fmt.Sprintf("nics[%d].auto_assign_ip", i))
+			}
+			if utils.HasChangedWith(planNIC[i].UseAsDefaultGateway, stateNIC[i].UseAsDefaultGateway) {
+				changed = append(changed, fmt.Sprintf("nics[%d].use_as_default_gateway", i))
+			}
+		}
+	}
+
+	var planDisks, stateDisks types.List
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("disks"), &planDisks)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("disks"), &stateDisks)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if utils.IsKnown(planDisks) && utils.IsKnown(stateDisks) {
+		var planDisk, stateDisk []diskModel
+		resp.Diagnostics.Append(planDisks.ElementsAs(ctx, &planDisk, false)...)
+		resp.Diagnostics.Append(stateDisks.ElementsAs(ctx, &stateDisk, false)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		for i := 0; i < len(planDisk) && i < len(stateDisk); i++ {
+			if valueChanged(planDisk[i].AllocationUnitSize, stateDisk[i].AllocationUnitSize) {
+				changed = append(changed, fmt.Sprintf("disks[%d].allocation_unit_size", i))
+			}
+			if valueChanged(planDisk[i].WinDiskLetter, stateDisk[i].WinDiskLetter) {
+				changed = append(changed, fmt.Sprintf("disks[%d].win_disk_letter", i))
+			}
+		}
+	}
+	if len(changed) == 0 {
+		return
+	}
+
+	resp.Diagnostics.AddWarning(
+		"Creation-only attribute changed",
+		fmt.Sprintf(
+			"%s only applies when the VM is created. The new value is recorded, but it has no effect on the existing VM."+
+				" To apply it, recreate the VM, for example with `terraform apply -replace=<address>`.",
+			strings.Join(changed, ", "),
+		),
+	)
 }
 
 func (r *vmResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -440,7 +581,7 @@ func (r *vmResource) Update(ctx context.Context, req resource.UpdateRequest, res
 		return
 	}
 
-	needsRefresh := false
+	needsRefresh := req.Identity == nil || req.Identity.Raw.IsFullyNull()
 
 	cpuChanged := utils.HasChangedWith(plan.CpuCount, state.CpuCount)
 	coresChanged := utils.HasChangedWith(plan.CoresPerSocket, state.CoresPerSocket)
@@ -498,6 +639,7 @@ func (r *vmResource) Update(ctx context.Context, req resource.UpdateRequest, res
 	}
 
 	if !needsRefresh {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return
 	}
 	var res struct{ Data client.VMGQL }
@@ -516,6 +658,7 @@ func (r *vmResource) Update(ctx context.Context, req resource.UpdateRequest, res
 	}
 	resp.Diagnostics.Append(plan.intoModel(ctx, &res.Data)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	resp.Diagnostics.Append(setVMIdentity(ctx, resp.Identity, res.Data.Fullname)...)
 }
 
 func (r *vmResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
