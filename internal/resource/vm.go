@@ -6,6 +6,8 @@ package resource
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/Vivicta-SC/terraform-provider-ocp/internal/client"
 	"github.com/Vivicta-SC/terraform-provider-ocp/internal/utils"
@@ -32,13 +34,14 @@ import (
 
 var _ resource.ResourceWithConfigure = &vmResource{}
 var _ resource.ResourceWithImportState = &vmResource{}
+var _ resource.ResourceWithModifyPlan = &vmResource{}
 
 // These attributes have no queryable equivalent on the OCP API - they only affect
 // how the VM is created (e.g. "join this VM to a domain during setup") and cannot
 // be read back. They're preserved as-is on ordinary refresh (never touched by
 // intoModel), and seeded with these same defaults on import so that importing a
 // VM whose config matches the common/default case produces a no-op plan instead
-// of an unconditional forced replacement.
+// of a spurious diff.
 const (
 	defaultJoinToDomain      = false
 	defaultAwaitDeletionTask = true
@@ -131,11 +134,11 @@ func (r *vmResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"join_to_domain": schema.BoolAttribute{
-				Description:   "Not readable via the OCP API. Preserved as-is on refresh; seeded to its default on import.",
-				Optional:      true,
-				Computed:      true,
-				Default:       booldefault.StaticBool(defaultJoinToDomain),
-				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()},
+				Description: "Only used when the VM is created: join the VM to its domain." +
+					" Not readable via the OCP API; seeded to its default on import. Changing it later does not recreate the VM.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(defaultJoinToDomain),
 			},
 			"cluster_type": schema.StringAttribute{
 				Description:   "Allowed values: `PRIMARY` & `SECONDARY`. Defaults to `PRIMARY`",
@@ -176,7 +179,7 @@ func (r *vmResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 					" Not readable via the OCP API; seeded to its default on import.",
 				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
-			"timeouts": timeoutAttribute(ctx, "20m", "15s", "20m", "20m"),
+			"timeouts": timeoutAttribute(ctx, defaultCreateTimeout, defaultReadTimeout, defaultUpdateTimeout, defaultDeleteTimeout),
 		},
 	}
 }
@@ -254,6 +257,28 @@ func (vm *vmResourceModel) intoModel(ctx context.Context, data *client.VMGQL) di
 	return diags
 }
 
+func nicsCreateInput(ctx context.Context, nics []nicModel, diags *diag.Diagnostics) []interface{} {
+	nicsInput := []interface{}{}
+	for _, nic := range nics {
+		nicInput := map[string]interface{}{
+			"network":             nic.NetworkID.ValueString(),
+			"autoAssignIp":        nic.AutoAssignIp.ValueBool(),
+			"useAsDefaultGateway": nic.UseAsDefaultGateway.ValueBool(),
+		}
+		if len(nic.IPv4.Elements()) > 0 {
+			ipsTF := make([]ipv4Model, 0, len(nic.IPv4.Elements()))
+			diags.Append(nic.IPv4.ElementsAs(ctx, &ipsTF, false)...)
+			ips := make([]string, 0, len(nic.IPv4.Elements()))
+			for _, ip := range ipsTF {
+				ips = append(ips, ip.IP.ValueString())
+			}
+			nicInput["ipList"] = ips
+		}
+		nicsInput = append(nicsInput, nicInput)
+	}
+	return nicsInput
+}
+
 func (r *vmResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var data vmResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
@@ -294,26 +319,7 @@ func (r *vmResource) Create(ctx context.Context, req resource.CreateRequest, res
 	if len(data.NICS.Elements()) > 0 {
 		nics := make([]nicModel, 0, len(data.NICS.Elements()))
 		resp.Diagnostics.Append(data.NICS.ElementsAs(ctx, &nics, false)...)
-
-		nicsInput := []interface{}{}
-		for _, nic := range nics {
-			nicInput := map[string]interface{}{
-				"network":             nic.NetworkID.ValueString(),
-				"autoAssignIp":        nic.AutoAssignIp.ValueBool(),
-				"useAsDefaultGateway": nic.UseAsDefaultGateway.ValueBool(),
-			}
-			if len(nic.IPv4.Elements()) > 0 {
-				ipsTF := make([]ipv4Model, 0, len(nic.IPv4.Elements()))
-				resp.Diagnostics.Append(nic.IPv4.ElementsAs(ctx, &ipsTF, false)...)
-				ips := make([]string, 0, len(nic.IPv4.Elements()))
-				for _, ip := range ipsTF {
-					ips = append(ips, ip.IP.ValueString())
-				}
-				nicInput["ipList"] = ips
-			}
-			nicsInput = append(nicsInput, nicInput)
-		}
-		input["interfaceList"] = nicsInput
+		input["interfaceList"] = nicsCreateInput(ctx, nics, &resp.Diagnostics)
 	}
 	if len(data.Disks.Elements()) > 0 {
 		disks := make([]diskModel, 0, len(data.Disks.Elements()))
@@ -321,15 +327,7 @@ func (r *vmResource) Create(ctx context.Context, req resource.CreateRequest, res
 
 		disksInput := []interface{}{}
 		for _, disk := range disks {
-			var letter string
-			if disk.WinDiskLetter.ValueString() != "" {
-				letter = disk.WinDiskLetter.ValueString()
-			}
-			disksInput = append(disksInput, map[string]interface{}{
-				"sizeGB":             disk.SizeGB.ValueInt32(),
-				"allocationUnitSize": disk.AllocationUnitSize.ValueInt32(),
-				"winDiskLetter":      letter,
-			})
+			disksInput = append(disksInput, disk.toInput())
 		}
 		input["localDiskList"] = disksInput
 	}
@@ -422,10 +420,83 @@ func (r *vmResource) ImportState(ctx context.Context, req resource.ImportStateRe
 	// the API (see the constants' doc comment above). Seed them with their schema
 	// defaults instead of leaving them null, so the subsequent Read - which never
 	// touches them - produces a no-op plan for the common case where the config
-	// also relies on those defaults, rather than an unconditional forced replace.
+	// also relies on those defaults, rather than a spurious diff.
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("join_to_domain"), types.BoolValue(defaultJoinToDomain))...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("await_deletion_task"), types.BoolValue(defaultAwaitDeletionTask))...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("allow_restart"), types.BoolValue(defaultAllowRestart))...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("timeouts"), defaultTimeoutsValue(defaultCreateTimeout, defaultReadTimeout, defaultUpdateTimeout, defaultDeleteTimeout))...)
+}
+
+func (r *vmResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+
+	var planJoin, stateJoin types.Bool
+	var planNICs, stateNICs types.List
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("join_to_domain"), &planJoin)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("join_to_domain"), &stateJoin)...)
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("nics"), &planNICs)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("nics"), &stateNICs)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	var changed []string
+	if utils.HasChangedWith(planJoin, stateJoin) {
+		changed = append(changed, "join_to_domain")
+	}
+	if utils.IsKnown(planNICs) && utils.IsKnown(stateNICs) {
+		var planNIC, stateNIC []nicModel
+		resp.Diagnostics.Append(planNICs.ElementsAs(ctx, &planNIC, false)...)
+		resp.Diagnostics.Append(stateNICs.ElementsAs(ctx, &stateNIC, false)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		for i := 0; i < len(planNIC) && i < len(stateNIC); i++ {
+			if utils.HasChangedWith(planNIC[i].AutoAssignIp, stateNIC[i].AutoAssignIp) {
+				changed = append(changed, fmt.Sprintf("nics[%d].auto_assign_ip", i))
+			}
+			if utils.HasChangedWith(planNIC[i].UseAsDefaultGateway, stateNIC[i].UseAsDefaultGateway) {
+				changed = append(changed, fmt.Sprintf("nics[%d].use_as_default_gateway", i))
+			}
+		}
+	}
+
+	var planDisks, stateDisks types.List
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("disks"), &planDisks)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("disks"), &stateDisks)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if utils.IsKnown(planDisks) && utils.IsKnown(stateDisks) {
+		var planDisk, stateDisk []diskModel
+		resp.Diagnostics.Append(planDisks.ElementsAs(ctx, &planDisk, false)...)
+		resp.Diagnostics.Append(stateDisks.ElementsAs(ctx, &stateDisk, false)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		for i := 0; i < len(planDisk) && i < len(stateDisk); i++ {
+			if valueChanged(planDisk[i].AllocationUnitSize, stateDisk[i].AllocationUnitSize) {
+				changed = append(changed, fmt.Sprintf("disks[%d].allocation_unit_size", i))
+			}
+			if valueChanged(planDisk[i].WinDiskLetter, stateDisk[i].WinDiskLetter) {
+				changed = append(changed, fmt.Sprintf("disks[%d].win_disk_letter", i))
+			}
+		}
+	}
+	if len(changed) == 0 {
+		return
+	}
+
+	resp.Diagnostics.AddWarning(
+		"Creation-only attribute changed",
+		fmt.Sprintf(
+			"%s only applies when the VM is created. The new value is recorded, but it has no effect on the existing VM."+
+				" To apply it, recreate the VM, for example with `terraform apply -replace=<address>`.",
+			strings.Join(changed, ", "),
+		),
+	)
 }
 
 func (r *vmResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -497,7 +568,63 @@ func (r *vmResource) Update(ctx context.Context, req resource.UpdateRequest, res
 		}
 	}
 
+	var planNICs, stateNICs []nicModel
+	resp.Diagnostics.Append(plan.NICS.ElementsAs(ctx, &planNICs, false)...)
+	resp.Diagnostics.Append(state.NICS.ElementsAs(ctx, &stateNICs, false)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if len(planNICs) > len(stateNICs) {
+		needsRefresh = true
+		input := map[string]interface{}{
+			"virtualHost":   plan.ID.ValueString(),
+			"interfaceList": nicsCreateInput(ctx, planNICs[len(stateNICs):], &resp.Diagnostics),
+		}
+		if resp.Diagnostics.HasError() {
+			return
+		}
+
+		var res struct{ ID string }
+		if err := r.client.DoMutate(
+			ctx,
+			client.GQLRequest{Query: client.VMQuery, Variables: map[string]interface{}{"input": input}, Operation: "addNICs"},
+			&res,
+			&client.DoOpts{Diags: &resp.Diagnostics},
+		); err != nil {
+			resp.Diagnostics.AddError("Client Error", err.Error())
+			return
+		}
+
+		tflog.Info(ctx, fmt.Sprintf("Awaiting VM NIC addition task with timeout: %s", timeout.String()))
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		if err := r.client.AwaitTask(ctx, res.ID, &client.DoOpts{Diags: &resp.Diagnostics}); err != nil {
+			resp.Diagnostics.AddError("Client Error", err.Error())
+		}
+	}
+
+	extendDisks, createDisks, diskDiags := diskMutationInputs(ctx, plan.Disks, state.Disks)
+	resp.Diagnostics.Append(diskDiags...)
+	if diskDiags.HasError() {
+		return
+	}
+	if len(extendDisks) > 0 && !resp.Diagnostics.HasError() {
+		needsRefresh = true
+		input := map[string]interface{}{"localDiskList": extendDisks}
+		if !r.awaitDiskMutation(ctx, "extendDisks", input, timeout, &resp.Diagnostics) {
+			return
+		}
+	}
+	if len(createDisks) > 0 && !resp.Diagnostics.HasError() {
+		needsRefresh = true
+		input := map[string]interface{}{"virtualHost": plan.ID.ValueString(), "localDiskList": createDisks}
+		if !r.awaitDiskMutation(ctx, "createDisks", input, timeout, &resp.Diagnostics) {
+			return
+		}
+	}
+
 	if !needsRefresh {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return
 	}
 	var res struct{ Data client.VMGQL }
@@ -516,6 +643,28 @@ func (r *vmResource) Update(ctx context.Context, req resource.UpdateRequest, res
 	}
 	resp.Diagnostics.Append(plan.intoModel(ctx, &res.Data)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *vmResource) awaitDiskMutation(ctx context.Context, operation string, input map[string]interface{}, timeout time.Duration, diags *diag.Diagnostics) bool {
+	var res struct{ ID string }
+	if err := r.client.DoMutate(
+		ctx,
+		client.GQLRequest{Query: client.VMQuery, Variables: map[string]interface{}{"input": input}, Operation: operation},
+		&res,
+		&client.DoOpts{Diags: diags},
+	); err != nil {
+		diags.AddError("Client Error", err.Error())
+		return false
+	}
+
+	tflog.Info(ctx, fmt.Sprintf("Awaiting VM disk task %s with timeout: %s", operation, timeout.String()))
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := r.client.AwaitTask(ctx, res.ID, &client.DoOpts{Diags: diags}); err != nil {
+		diags.AddError("Client Error", err.Error())
+		return false
+	}
+	return true
 }
 
 func (r *vmResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

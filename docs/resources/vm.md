@@ -36,9 +36,9 @@ Use this resource to manage OCP VirtualHost.
 - `await_deletion_task` (Boolean) Set to await VM deletion task, otherwise VM will be considered deleted immediatelly. Only use this, if potential new VM does not use the same resources - IPs, hostname, etc. Not readable via the OCP API; seeded to its default on import.
 - `cluster_type` (String) Allowed values: `PRIMARY` & `SECONDARY`. Defaults to `PRIMARY`
 - `cores_per_socket` (Number)
-- `disks` (Attributes List) (see [below for nested schema](#nestedatt--disks))
-- `join_to_domain` (Boolean) Not readable via the OCP API. Preserved as-is on refresh; seeded to its default on import.
-- `nics` (Attributes List) (see [below for nested schema](#nestedatt--nics))
+- `disks` (Attributes List) Disks in addition to the OS disk. Adding disks at the end of the list and increasing `size_gb` are applied in place. Removing, reordering or shrinking a disk recreates the VM. (see [below for nested schema](#nestedatt--disks))
+- `join_to_domain` (Boolean) Only used when the VM is created: join the VM to its domain. Not readable via the OCP API; seeded to its default on import. Changing it later does not recreate the VM.
+- `nics` (Attributes List) NICs can be added to an existing VM in place by appending them to the end of the list. Any other change to the list (removing, reordering or changing an existing NIC) recreates the VM. (see [below for nested schema](#nestedatt--nics))
 - `os_disk_size_gb` (Number)
 - `tag_ids` (Set of String)
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
@@ -53,12 +53,12 @@ Use this resource to manage OCP VirtualHost.
 
 Required:
 
-- `size_gb` (Number)
+- `size_gb` (Number) Increasing the size extends the disk in place. Decreasing it recreates the VM.
 
 Optional:
 
-- `allocation_unit_size` (Number) Not readable via the OCP API. Preserved as-is on refresh; seeded to its default on import.
-- `win_disk_letter` (String) Not readable via the OCP API; unset on import.
+- `allocation_unit_size` (Number) Only used when the disk is created (NTFS allocation unit size, Windows only). Not readable via the OCP API; seeded to its default on import. Changing it later does not recreate the VM.
+- `win_disk_letter` (String) Only used when the disk is created (drive letter, Windows only). Not readable via the OCP API; unset on import. Changing it later does not recreate the VM.
 
 Read-Only:
 
@@ -74,9 +74,9 @@ Required:
 
 Optional:
 
-- `auto_assign_ip` (Boolean) Not readable via the OCP API. Preserved as-is on refresh; seeded to its default on import.
+- `auto_assign_ip` (Boolean) Only used when the VM is created: assign a free IP automatically instead of using `ipv4`. Not readable via the OCP API; seeded to its default on import. Changing it later does not recreate the VM.
 - `ipv4` (Attributes List) (see [below for nested schema](#nestedatt--nics--ipv4))
-- `use_as_default_gateway` (Boolean) Not readable via the OCP API. Preserved as-is on refresh; seeded to its default on import.
+- `use_as_default_gateway` (Boolean) Only used when the VM is created: use this NIC as the VM's default gateway. On import it is derived from whether the NIC reports a gateway IP (`default_gateway_ip`). Changing it later does not recreate the VM.
 
 Read-Only:
 

@@ -34,31 +34,43 @@ const defaultAllocationUnitSize int32 = 16384
 func disksAttribute() schema.ListNestedAttribute {
 	// TODO: Make this into Map with Label key?
 	return schema.ListNestedAttribute{
-		Optional:      true,
-		Computed:      true,
-		Default:       listdefault.StaticValue(types.ListValueMust(diskObjectType, []attr.Value{})),
-		PlanModifiers: []planmodifier.List{listplanmodifier.RequiresReplace()},
+		Description: "Disks in addition to the OS disk. Adding disks at the end of the list and increasing `size_gb`" +
+			" are applied in place. Removing, reordering or shrinking a disk recreates the VM.",
+		Optional: true,
+		Computed: true,
+		Default:  listdefault.StaticValue(types.ListValueMust(diskObjectType, []attr.Value{})),
+		PlanModifiers: []planmodifier.List{listplanmodifier.RequiresReplaceIf(
+			replaceWhenDisksRemoved,
+			"Terraform will destroy and recreate the resource if a disk is removed.",
+			"Terraform will destroy and recreate the resource if a disk is removed.",
+		)},
 		NestedObject: schema.NestedAttributeObject{
 			Attributes: map[string]schema.Attribute{
 				"id": schema.StringAttribute{
 					Computed:      true,
-					PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+					PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 				},
 				"size_gb": schema.Int32Attribute{
-					Required: true,
+					Description: "Increasing the size extends the disk in place. Decreasing it recreates the VM.",
+					Required:    true,
+					PlanModifiers: []planmodifier.Int32{int32planmodifier.RequiresReplaceIf(
+						replaceWhenDiskShrinks,
+						"Terraform will destroy and recreate the resource if a disk is shrunk.",
+						"Terraform will destroy and recreate the resource if a disk is shrunk.",
+					)},
 				},
 				"allocation_unit_size": schema.Int32Attribute{
-					Description:   "Not readable via the OCP API. Preserved as-is on refresh; seeded to its default on import.",
-					Optional:      true,
-					Computed:      true,
-					Default:       int32default.StaticInt32(defaultAllocationUnitSize),
-					PlanModifiers: []planmodifier.Int32{int32planmodifier.RequiresReplace()},
+					Description: "Only used when the disk is created (NTFS allocation unit size, Windows only)." +
+						" Not readable via the OCP API; seeded to its default on import. Changing it later does not recreate the VM.",
+					Optional: true,
+					Computed: true,
+					Default:  int32default.StaticInt32(defaultAllocationUnitSize),
 				},
 				"win_disk_letter": schema.StringAttribute{
-					Description:   "Not readable via the OCP API; unset on import.",
-					Optional:      true,
-					PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
-					Validators:    []validator.String{stringvalidator.LengthAtMost(1)},
+					Description: "Only used when the disk is created (drive letter, Windows only)." +
+						" Not readable via the OCP API; unset on import. Changing it later does not recreate the VM.",
+					Optional:   true,
+					Validators: []validator.String{stringvalidator.LengthAtMost(1)},
 				},
 			},
 		},
@@ -79,6 +91,51 @@ type diskModel struct {
 	SizeGB             types.Int32  `tfsdk:"size_gb"`
 	AllocationUnitSize types.Int32  `tfsdk:"allocation_unit_size"`
 	WinDiskLetter      types.String `tfsdk:"win_disk_letter"`
+}
+
+func replaceWhenDisksRemoved(_ context.Context, req planmodifier.ListRequest, resp *listplanmodifier.RequiresReplaceIfFuncResponse) {
+	resp.RequiresReplace = req.PlanValue.IsUnknown() || len(req.PlanValue.Elements()) < len(req.StateValue.Elements())
+}
+
+func replaceWhenDiskShrinks(_ context.Context, req planmodifier.Int32Request, resp *int32planmodifier.RequiresReplaceIfFuncResponse) {
+	if req.StateValue.IsNull() {
+		return
+	}
+	resp.RequiresReplace = req.PlanValue.IsUnknown() || req.PlanValue.ValueInt32() < req.StateValue.ValueInt32()
+}
+
+func (disk diskModel) toInput() map[string]interface{} {
+	return map[string]interface{}{
+		"sizeGB":             disk.SizeGB.ValueInt32(),
+		"allocationUnitSize": disk.AllocationUnitSize.ValueInt32(),
+		"winDiskLetter":      disk.WinDiskLetter.ValueString(),
+	}
+}
+
+func diskMutationInputs(ctx context.Context, plan, state types.List) (extend, create []interface{}, diags diag.Diagnostics) {
+	var planDisks, stateDisks []diskModel
+	diags.Append(plan.ElementsAs(ctx, &planDisks, false)...)
+	diags.Append(state.ElementsAs(ctx, &stateDisks, false)...)
+	if diags.HasError() {
+		return nil, nil, diags
+	}
+
+	for i, disk := range planDisks {
+		switch {
+		case i >= len(stateDisks):
+			create = append(create, disk.toInput())
+		case disk.SizeGB.ValueInt32() > stateDisks[i].SizeGB.ValueInt32():
+			extend = append(extend, map[string]interface{}{
+				"localDisk": stateDisks[i].ID.ValueString(),
+				"sizeGB":    disk.SizeGB.ValueInt32(),
+			})
+		}
+	}
+	return extend, create, diags
+}
+
+func valueChanged(plan, state attr.Value) bool {
+	return !plan.IsUnknown() && !plan.Equal(state)
 }
 
 // findOSDisk returns the OS disk entry from a VM's localDiskList, or nil if
@@ -135,10 +192,10 @@ func (vm *vmResourceModel) fromDisksGQL(ctx context.Context, data []*client.Disk
 			// No prior state to preserve _wo arguments from (e.g. this is an
 			// import). allocation_unit_size has no API equivalent, so fall back
 			// to the schema default rather than leaving it null - that keeps a
-			// plan matching the common/default config a no-op instead of an
-			// unconditional forced replace. win_disk_letter has no default and
-			// is left unset; a config specifying it post-import will show an
-			// honest, unavoidable diff.
+			// plan matching the common/default config a no-op instead of a
+			// diff. win_disk_letter has no default and is left unset; a config
+			// specifying it post-import shows a change and a plan warning, but
+			// does not force a replace.
 			disk = &diskModel{AllocationUnitSize: types.Int32Value(defaultAllocationUnitSize)}
 		}
 		diags.Append(disk.intoModel(ctx, diskGQL)...)
